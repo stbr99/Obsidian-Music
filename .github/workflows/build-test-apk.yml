@@ -24,12 +24,19 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # Reuse one signing key, so a new build installs over the previous Obsidian Dev.
+      - name: Keep the same signing key between builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: obsidian-dev-signing-key-v1
+
       - name: Apply the playlist reorder patch
         run: git apply playlist-custom-order.patch
 
       - name: Make it a separate test app (Obsidian Dev)
         run: |
-          sed -i 's/^        debug {$/        debug {\n            applicationIdSuffix = ".dev"/' app/build.gradle.kts
+          sed -i 's/^        release {$/        release {\n            applicationIdSuffix = ".dev"/' app/build.gradle.kts
           sed -i 's|<string name="app_name">Obsidian Music</string>|<string name="app_name">Obsidian Dev</string>|' app/src/main/res/values/strings.xml
           grep -n 'applicationIdSuffix' app/build.gradle.kts
           grep -n 'name="app_name"' app/src/main/res/values/strings.xml
@@ -37,11 +44,12 @@ jobs:
       - name: Run the unit test for the new ordering logic
         run: bash ./gradlew testDebugUnitTest --tests "com.varun.obsidian.core.data.local.PlaylistCustomOrderTest"
 
+      # Release build: optimized like the official app. Debug builds run much slower.
       - name: Build the APK
-        run: bash ./gradlew assembleDebug
+        run: bash ./gradlew assembleRelease
 
       - name: Upload the APK
         uses: actions/upload-artifact@v4
         with:
           name: obsidian-dev-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/release/*.apk
