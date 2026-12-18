@@ -1,0 +1,602 @@
+From 407ce2fb5abffb1ce0a030ac6cc7a8ef9b6b4d39 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?J=C3=B3el?= <joel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:17:32 +0000
+Subject: [PATCH] Let users set a custom song order in playlists
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adds an "Edit order…" option to a playlist's sort menu. It opens a full-screen
+editor where songs can be dragged by their handle (or long-pressed) into a new
+order, then saved. The order is stored in playlist_tracks.sourcePosition, which
+the Default sort already uses, so no database migration is needed. Synced
+Spotify/YouTube playlists and Liked Songs are excluded.
+---
+ .../obsidian/core/data/local/PlaylistDao.kt   |  30 ++
+ .../data/repository/PlaylistRepository.kt     |   9 +
+ .../features/library/PlaylistReorderDialog.kt | 362 ++++++++++++++++++
+ .../features/library/PlaylistScreen.kt        |  43 +++
+ .../features/library/PlaylistViewModel.kt     |  12 +
+ .../data/local/PlaylistCustomOrderTest.kt     |  35 ++
+ 6 files changed, 491 insertions(+)
+ create mode 100644 app/src/main/java/com/varun/obsidian/features/library/PlaylistReorderDialog.kt
+ create mode 100644 app/src/test/java/com/varun/obsidian/core/data/local/PlaylistCustomOrderTest.kt
+
+diff --git a/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt b/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt
+index 584bb60..8daf02a 100644
+--- a/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt
++++ b/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt
+@@ -159,6 +159,24 @@ interface PlaylistDao {
+     @Query("SELECT * FROM playlist_tracks WHERE playlistId = :playlistId ORDER BY sourcePosition, timestamp, id")
+     fun getTracksForPlaylist(playlistId: Long): Flow<List<PlaylistTrackEntity>>
+ 
++    @Query("UPDATE playlist_tracks SET sourcePosition = :position WHERE id = :rowId AND playlistId = :playlistId")
++    suspend fun setTrackPosition(playlistId: Long, rowId: Long, position: Int)
++
++    /**
++     * Saves a user-chosen song order. Rows are identified by their row id, so a song that
++     * appears twice keeps both copies. Rows added since the editor opened go after the
++     * reordered ones, in their current order. Returns false when the playlist is gone.
++     */
++    @Transaction
++    suspend fun reorderTracks(playlistId: Long, orderedRowIds: List<Long>): Boolean {
++        if (getPlaylistByIdSync(playlistId) == null) return false
++        val current = getTracksForPlaylistSync(playlistId).map { it.id }
++        customOrder(current, orderedRowIds).forEachIndexed { position, rowId ->
++            setTrackPosition(playlistId, rowId, position)
++        }
++        return true
++    }
++
+     @Query("SELECT COUNT(*) FROM playlist_tracks WHERE playlistId = :playlistId")
+     fun getTrackCountForPlaylist(playlistId: Long): Flow<Int>
+ 
+@@ -376,6 +394,18 @@ internal fun orderedSnapshot(
+         .map { it.copy(occurrence = 0, sourcePosition = Int.MAX_VALUE) }
+ }
+ 
++/**
++ * Final row order for a custom reorder. [requested] is the order the user arranged; ids that
++ * no longer exist are dropped, and rows the user never saw (added meanwhile) keep their
++ * relative order at the end.
++ */
++internal fun customOrder(current: List<Long>, requested: List<Long>): List<Long> {
++    val existing = current.toHashSet()
++    val kept = requested.distinct().filter { it in existing }
++    val keptSet = kept.toHashSet()
++    return kept + current.filter { it !in keptSet }
++}
++
+ internal fun likeChanges(
+     remote: Set<String>, previous: Map<String, Long>, current: Map<String, Long>
+ ): Pair<Set<String>, Set<String>> {
+diff --git a/app/src/main/java/com/varun/obsidian/core/data/repository/PlaylistRepository.kt b/app/src/main/java/com/varun/obsidian/core/data/repository/PlaylistRepository.kt
+index 1e9ee04..9f42172 100644
+--- a/app/src/main/java/com/varun/obsidian/core/data/repository/PlaylistRepository.kt
++++ b/app/src/main/java/com/varun/obsidian/core/data/repository/PlaylistRepository.kt
+@@ -206,6 +206,15 @@ class PlaylistRepository @Inject constructor(
+         }
+     }
+ 
++    suspend fun reorderTracks(playlistId: Long, orderedRowIds: List<Long>) {
++        withContext(Dispatchers.IO) {
++            if (playlistDao.reorderTracks(playlistId, orderedRowIds)) {
++                // The generated cover is built from the first tracks, so it follows the new order.
++                refreshCoverArt(playlistId)
++            }
++        }
++    }
++
+     suspend fun removeTrackFromPlaylist(playlistId: Long, videoId: String, occurrenceId: Long? = null) {
+         withContext(Dispatchers.IO) {
+             playlistDao.removeTrack(playlistId, videoId, occurrenceId)
+diff --git a/app/src/main/java/com/varun/obsidian/features/library/PlaylistReorderDialog.kt b/app/src/main/java/com/varun/obsidian/features/library/PlaylistReorderDialog.kt
+new file mode 100644
+index 0000000..0d0d6ed
+--- /dev/null
++++ b/app/src/main/java/com/varun/obsidian/features/library/PlaylistReorderDialog.kt
+@@ -0,0 +1,362 @@
++package com.varun.obsidian.features.library
++
++import androidx.compose.foundation.background
++import androidx.compose.foundation.gestures.detectDragGestures
++import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
++import androidx.compose.foundation.gestures.scrollBy
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.PaddingValues
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.systemBarsPadding
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.LazyListState
++import androidx.compose.foundation.lazy.itemsIndexed
++import androidx.compose.foundation.lazy.rememberLazyListState
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.rounded.Close
++import androidx.compose.material.icons.rounded.DragHandle
++import androidx.compose.material.icons.rounded.MusicNote
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableFloatStateOf
++import androidx.compose.runtime.mutableIntStateOf
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.setValue
++import androidx.compose.runtime.toMutableStateList
++import androidx.compose.runtime.withFrameNanos
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.graphicsLayer
++import androidx.compose.ui.hapticfeedback.HapticFeedbackType
++import androidx.compose.ui.input.pointer.pointerInput
++import androidx.compose.ui.layout.ContentScale
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.platform.LocalHapticFeedback
++import androidx.compose.ui.semantics.CustomAccessibilityAction
++import androidx.compose.ui.semantics.customActions
++import androidx.compose.ui.semantics.semantics
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import androidx.compose.ui.window.Dialog
++import androidx.compose.ui.window.DialogProperties
++import androidx.compose.ui.zIndex
++import coil.compose.AsyncImage
++import com.varun.obsidian.core.data.local.PlaylistTrackEntity
++import com.varun.obsidian.core.utils.ArtworkUtils
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.launch
++import kotlin.math.abs
++import kotlin.math.sign
++
++/**
++ * Full-screen editor for a playlist's custom song order.
++ *
++ * Drag a song by its handle (or long-press anywhere on the row) and drop it where it should go.
++ * Nothing is written until Save; Cancel or Back throws the changes away.
++ */
++@Composable
++fun PlaylistReorderDialog(
++    tracks: List<PlaylistTrackEntity>,
++    onDismiss: () -> Unit,
++    onSave: (orderedRowIds: List<Long>) -> Unit,
++) {
++    // Snapshot of the order when the editor opened. Row ids are unique even for duplicate songs.
++    val items = remember { tracks.toMutableStateList() }
++    val listState = rememberLazyListState()
++    val scope = rememberCoroutineScope()
++    val haptics = LocalHapticFeedback.current
++    val context = LocalContext.current
++
++    fun move(from: Int, to: Int) {
++        if (from == to || from !in items.indices || to !in items.indices) return
++        items.add(to, items.removeAt(from))
++    }
++
++    val dragState = remember(listState) { ReorderDragState(listState, scope, ::move) }
++
++    // Scroll the list while a song is held near the top or bottom edge.
++    LaunchedEffect(dragState.isDragging) {
++        while (dragState.isDragging) {
++            val overscroll = dragState.overscroll()
++            if (overscroll != 0f) {
++                val speed = (abs(overscroll) * 0.3f).coerceIn(4f, 40f)
++                listState.scrollBy(speed * sign(overscroll))
++                dragState.swapIfNeeded()
++            }
++            withFrameNanos { }
++        }
++    }
++
++    Dialog(
++        onDismissRequest = onDismiss,
++        properties = DialogProperties(usePlatformDefaultWidth = false)
++    ) {
++        Column(
++            modifier = Modifier
++                .fillMaxSize()
++                .background(Color(0xFF000000))
++                .systemBarsPadding()
++        ) {
++            Row(
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .padding(horizontal = 8.dp, vertical = 8.dp),
++                verticalAlignment = Alignment.CenterVertically
++            ) {
++                IconButton(onClick = onDismiss) {
++                    Icon(Icons.Rounded.Close, contentDescription = "Cancel", tint = Color.White)
++                }
++                Column(modifier = Modifier.weight(1f).padding(start = 4.dp)) {
++                    Text(
++                        text = "Edit order",
++                        color = Color.White,
++                        fontSize = 20.sp,
++                        fontWeight = FontWeight.Bold
++                    )
++                    Text(
++                        text = "Drag the handles to reorder",
++                        color = Color.White.copy(alpha = 0.6f),
++                        fontSize = 13.sp
++                    )
++                }
++                TextButton(
++                    onClick = { onSave(items.map { it.id }) },
++                    enabled = !dragState.isDragging
++                ) {
++                    Text(
++                        text = "Save",
++                        color = MaterialTheme.colorScheme.primary,
++                        fontWeight = FontWeight.Bold,
++                        fontSize = 16.sp
++                    )
++                }
++            }
++
++            LazyColumn(
++                state = listState,
++                modifier = Modifier.fillMaxSize(),
++                contentPadding = PaddingValues(bottom = 32.dp)
++            ) {
++                itemsIndexed(items, key = { _, track -> track.id }) { index, track ->
++                    val isDragged = dragState.draggingIndex == index
++                    val itemModifier = if (isDragged) {
++                        Modifier
++                            .zIndex(1f)
++                            .graphicsLayer {
++                                translationY = dragState.draggingOffset
++                                scaleX = 1.02f
++                                scaleY = 1.02f
++                            }
++                    } else {
++                        Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
++                    }
++
++                    fun startDrag() {
++                        val current = items.indexOfFirst { it.id == track.id }
++                        if (current >= 0 && dragState.start(current)) {
++                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
++                        }
++                    }
++
++                    Row(
++                        modifier = itemModifier
++                            .fillMaxWidth()
++                            .background(if (isDragged) Color(0xFF1C1C1F) else Color(0xFF000000))
++                            .pointerInput(track.id) {
++                                detectDragGesturesAfterLongPress(
++                                    onDragStart = { startDrag() },
++                                    onDrag = { change, amount ->
++                                        change.consume()
++                                        dragState.drag(amount.y)
++                                    },
++                                    onDragEnd = { dragState.stop() },
++                                    onDragCancel = { dragState.stop() }
++                                )
++                            }
++                            .semantics {
++                                customActions = buildList {
++                                    if (index > 0) add(CustomAccessibilityAction("Move up") {
++                                        move(index, index - 1); true
++                                    })
++                                    if (index < items.lastIndex) add(CustomAccessibilityAction("Move down") {
++                                        move(index, index + 1); true
++                                    })
++                                }
++                            }
++                            .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
++                        verticalAlignment = Alignment.CenterVertically
++                    ) {
++                        Box(
++                            modifier = Modifier
++                                .size(48.dp)
++                                .clip(RoundedCornerShape(8.dp))
++                                .background(Color.White.copy(alpha = 0.08f)),
++                            contentAlignment = Alignment.Center
++                        ) {
++                            val thumb = track.thumbnailUrl.takeIf { it.isNotBlank() }
++                            if (thumb != null) {
++                                AsyncImage(
++                                    model = remember(thumb) {
++                                        ArtworkUtils.buildFastThumbnailModel(context, thumb, 144)
++                                    },
++                                    contentDescription = null,
++                                    contentScale = ContentScale.Crop,
++                                    modifier = Modifier.fillMaxSize()
++                                )
++                            } else {
++                                Icon(
++                                    Icons.Rounded.MusicNote,
++                                    contentDescription = null,
++                                    tint = Color.White.copy(alpha = 0.5f),
++                                    modifier = Modifier.size(22.dp)
++                                )
++                            }
++                        }
++                        Spacer(Modifier.width(12.dp))
++                        Column(
++                            modifier = Modifier.weight(1f),
++                            verticalArrangement = Arrangement.Center
++                        ) {
++                            Text(
++                                text = track.title,
++                                color = Color.White,
++                                fontSize = 15.sp,
++                                fontWeight = FontWeight.SemiBold,
++                                maxLines = 1,
++                                overflow = TextOverflow.Ellipsis
++                            )
++                            Spacer(Modifier.height(2.dp))
++                            Text(
++                                text = track.artist,
++                                color = Color.White.copy(alpha = 0.6f),
++                                fontSize = 13.sp,
++                                maxLines = 1,
++                                overflow = TextOverflow.Ellipsis
++                            )
++                        }
++                        // The handle starts a drag immediately, without the long-press wait.
++                        Box(
++                            modifier = Modifier
++                                .size(48.dp)
++                                .pointerInput(track.id) {
++                                    detectDragGestures(
++                                        onDragStart = { startDrag() },
++                                        onDrag = { change, amount ->
++                                            change.consume()
++                                            dragState.drag(amount.y)
++                                        },
++                                        onDragEnd = { dragState.stop() },
++                                        onDragCancel = { dragState.stop() }
++                                    )
++                                },
++                            contentAlignment = Alignment.Center
++                        ) {
++                            Icon(
++                                Icons.Rounded.DragHandle,
++                                contentDescription = "Drag to reorder ${track.title}",
++                                tint = Color.White.copy(alpha = 0.7f)
++                            )
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++/**
++ * Tracks the song being dragged. Positions come from the list's live layout, so the dragged
++ * row stays under the finger while other rows swap places and the list auto-scrolls.
++ */
++private class ReorderDragState(
++    private val listState: LazyListState,
++    private val scope: CoroutineScope,
++    private val onMove: (from: Int, to: Int) -> Unit,
++) {
++    var draggingIndex by mutableStateOf<Int?>(null)
++        private set
++    val isDragging: Boolean get() = draggingIndex != null
++
++    private var initialOffset by mutableIntStateOf(0)
++    private var draggedDelta by mutableFloatStateOf(0f)
++
++    private val draggingItem
++        get() = draggingIndex?.let { index ->
++            listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
++        }
++
++    /** How far the dragged row is drawn from its laid-out position. */
++    val draggingOffset: Float
++        get() = draggingItem?.let { initialOffset + draggedDelta - it.offset } ?: 0f
++
++    fun start(index: Int): Boolean {
++        val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return false
++        draggingIndex = index
++        initialOffset = item.offset
++        draggedDelta = 0f
++        return true
++    }
++
++    fun drag(dy: Float) {
++        if (!isDragging) return
++        draggedDelta += dy
++        swapIfNeeded()
++    }
++
++    /** Moves the dragged song once its middle passes over another row. */
++    fun swapIfNeeded() {
++        val item = draggingItem ?: return
++        val middle = (item.offset + draggingOffset + item.size / 2f).toInt()
++        val target = listState.layoutInfo.visibleItemsInfo.firstOrNull {
++            it.index != item.index && middle in it.offset..(it.offset + it.size)
++        } ?: return
++        val firstIndex = listState.firstVisibleItemIndex
++        val firstOffset = listState.firstVisibleItemScrollOffset
++        onMove(item.index, target.index)
++        draggingIndex = target.index
++        // Without this, moving the first visible row makes the list jump to follow it.
++        if (item.index == firstIndex || target.index == firstIndex) {
++            scope.launch { listState.scrollToItem(firstIndex, firstOffset) }
++        }
++    }
++
++    /** Pixels the dragged row sticks out past the top (negative) or bottom (positive) edge. */
++    fun overscroll(): Float {
++        val item = draggingItem ?: return 0f
++        val start = item.offset + draggingOffset
++        val end = start + item.size
++        val info = listState.layoutInfo
++        return when {
++            draggingOffset > 0 && end > info.viewportEndOffset -> end - info.viewportEndOffset
++            draggingOffset < 0 && start < info.viewportStartOffset -> start - info.viewportStartOffset
++            else -> 0f
++        }
++    }
++
++    fun stop() {
++        draggingIndex = null
++        draggedDelta = 0f
++    }
++}
+diff --git a/app/src/main/java/com/varun/obsidian/features/library/PlaylistScreen.kt b/app/src/main/java/com/varun/obsidian/features/library/PlaylistScreen.kt
+index c68797a..2eae512 100644
+--- a/app/src/main/java/com/varun/obsidian/features/library/PlaylistScreen.kt
++++ b/app/src/main/java/com/varun/obsidian/features/library/PlaylistScreen.kt
+@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
+ import androidx.compose.material.icons.rounded.Shuffle
+ import androidx.compose.material.icons.rounded.Search
+ import androidx.compose.material.icons.rounded.Sort
++import androidx.compose.material.icons.rounded.DragHandle
+ import androidx.compose.material.icons.rounded.Check
+ import androidx.compose.material.icons.rounded.Add
+ import androidx.compose.material.icons.rounded.Refresh
+@@ -183,6 +184,9 @@ fun PlaylistScreen(
+     val canSort = playlist?.isLikedSongs != true
+     val sortOrder by viewModel.sortOrder.collectAsStateWithLifecycle()
+     var sortMenuOpen by remember { mutableStateOf(false) }
++    // Synced Spotify/YouTube playlists are not offered: each sync rewrites their order from the source.
++    val canReorder = canSort && playlist?.canSyncSource() != true && tracks.size > 1
++    var showReorderDialog by remember { mutableStateOf(false) }
+ 
+     val sortedTracks = remember(tracks, sortOrder, canSort) {
+         if (canSort) tracks.sortedWithOrder(sortOrder) else tracks
+@@ -512,6 +516,34 @@ fun PlaylistScreen(
+                                         }
+                                     )
+                                 }
++                                if (canReorder) {
++                                    HorizontalDivider(
++                                        modifier = Modifier.padding(vertical = 4.dp),
++                                        color = Color.White.copy(alpha = 0.12f)
++                                    )
++                                    DropdownMenuItem(
++                                        text = {
++                                            Text(
++                                                text = "Edit order…",
++                                                color = Color.White,
++                                                fontSize = 14.sp,
++                                                maxLines = 1
++                                            )
++                                        },
++                                        leadingIcon = {
++                                            Icon(
++                                                imageVector = Icons.Rounded.DragHandle,
++                                                contentDescription = null,
++                                                tint = Color.White,
++                                                modifier = Modifier.size(18.dp)
++                                            )
++                                        },
++                                        onClick = {
++                                            sortMenuOpen = false
++                                            showReorderDialog = true
++                                        }
++                                    )
++                                }
+                             }
+                         }
+                     }
+@@ -1086,6 +1118,17 @@ fun PlaylistScreen(
+ } // End of Screen function
+ 
+ 
++    if (showReorderDialog) {
++        PlaylistReorderDialog(
++            tracks = tracks,
++            onDismiss = { showReorderDialog = false },
++            onSave = { orderedRowIds ->
++                viewModel.saveCustomOrder(orderedRowIds)
++                showReorderDialog = false
++            }
++        )
++    }
++
+     com.varun.obsidian.core.components.ObsidianDialog(
+         visible = trackToDelete != null,
+         title = "Delete Song",
+diff --git a/app/src/main/java/com/varun/obsidian/features/library/PlaylistViewModel.kt b/app/src/main/java/com/varun/obsidian/features/library/PlaylistViewModel.kt
+index c62ad7e..986d334 100644
+--- a/app/src/main/java/com/varun/obsidian/features/library/PlaylistViewModel.kt
++++ b/app/src/main/java/com/varun/obsidian/features/library/PlaylistViewModel.kt
+@@ -280,6 +280,18 @@ class PlaylistViewModel @Inject constructor(
+         }
+     }
+ 
++    /**
++     * Saves the order from the reorder editor and switches this playlist to the
++     * Default (custom) order so the user sees the result straight away.
++     */
++    fun saveCustomOrder(orderedRowIds: List<Long>) {
++        if (playlistId == -1L || orderedRowIds.isEmpty()) return
++        updateSortOrder(SongSort.DEFAULT)
++        viewModelScope.launch {
++            playlistRepository.reorderTracks(playlistId, orderedRowIds)
++        }
++    }
++
+     fun retryDownload(track: PlaylistTrackEntity) {
+         val current = _playlist.value ?: return
+         if (!current.isDownloadFolder) return
+diff --git a/app/src/test/java/com/varun/obsidian/core/data/local/PlaylistCustomOrderTest.kt b/app/src/test/java/com/varun/obsidian/core/data/local/PlaylistCustomOrderTest.kt
+new file mode 100644
+index 0000000..a2ec956
+--- /dev/null
++++ b/app/src/test/java/com/varun/obsidian/core/data/local/PlaylistCustomOrderTest.kt
+@@ -0,0 +1,35 @@
++package com.varun.obsidian.core.data.local
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class PlaylistCustomOrderTest {
++
++    @Test
++    fun appliesRequestedOrder() {
++        assertEquals(listOf(3L, 1L, 2L), customOrder(listOf(1L, 2L, 3L), listOf(3L, 1L, 2L)))
++    }
++
++    @Test
++    fun rowsAddedWhileEditingGoLastInTheirCurrentOrder() {
++        assertEquals(
++            listOf(2L, 1L, 4L, 5L),
++            customOrder(current = listOf(1L, 4L, 2L, 5L), requested = listOf(2L, 1L))
++        )
++    }
++
++    @Test
++    fun rowsRemovedWhileEditingAreDropped() {
++        assertEquals(listOf(3L, 1L), customOrder(current = listOf(1L, 3L), requested = listOf(3L, 2L, 1L)))
++    }
++
++    @Test
++    fun duplicateIdsInRequestAreIgnored() {
++        assertEquals(listOf(2L, 1L), customOrder(current = listOf(1L, 2L), requested = listOf(2L, 2L, 1L)))
++    }
++
++    @Test
++    fun emptyRequestKeepsCurrentOrder() {
++        assertEquals(listOf(1L, 2L, 3L), customOrder(listOf(1L, 2L, 3L), emptyList()))
++    }
++}
+-- 
+2.43.0
+
