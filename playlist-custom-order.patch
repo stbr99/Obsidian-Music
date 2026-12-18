@@ -1,4 +1,4 @@
-From 359da7d4e4a063d06beb77998d4887419d855e17 Mon Sep 17 00:00:00 2001
+From 81f74b5839170f1f40454279da5bfef06d53aa9d Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?J=C3=B3el?= <joel@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 18:17:32 +0000
 Subject: [PATCH] Let users set a custom song order in playlists
@@ -23,14 +23,14 @@ Liked Songs is left out, as it already has no sort menu.
  .../core/data/AppDataBackupManager.kt         |   5 +-
  .../obsidian/core/data/local/AppDatabase.kt   |   2 +-
  .../core/data/local/DatabaseModule.kt         |   8 +-
- .../obsidian/core/data/local/PlaylistDao.kt   |  84 +++-
+ .../obsidian/core/data/local/PlaylistDao.kt   |  86 +++-
  .../core/data/local/PlaylistEntity.kt         |   5 +-
  .../data/repository/PlaylistRepository.kt     |  14 +
  .../features/library/PlaylistReorderDialog.kt | 409 ++++++++++++++++++
  .../features/library/PlaylistScreen.kt        |  77 ++++
  .../features/library/PlaylistViewModel.kt     |  21 +
  .../data/local/PlaylistCustomOrderTest.kt     |  94 ++++
- 10 files changed, 713 insertions(+), 6 deletions(-)
+ 10 files changed, 715 insertions(+), 6 deletions(-)
  create mode 100644 app/src/main/java/com/varun/obsidian/features/library/PlaylistReorderDialog.kt
  create mode 100644 app/src/test/java/com/varun/obsidian/core/data/local/PlaylistCustomOrderTest.kt
 
@@ -104,21 +104,23 @@ index 6b00c46..68b55bc 100644
          // v11 is a broken intermediate state (identity-hash mismatch) — safe to wipe
          // because the import tables it contained were brand-new and empty.
 diff --git a/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt b/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt
-index 584bb60..1d4a17e 100644
+index 584bb60..2887c71 100644
 --- a/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt
 +++ b/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt
-@@ -131,8 +131,20 @@ interface PlaylistDao {
+@@ -131,8 +131,22 @@ interface PlaylistDao {
          val current = getTracksForPlaylistSync(playlistId)
          val old = current.filter { it.occurrence != 0 }
          if (onlyIfEmpty && old.isNotEmpty()) return emptyList()
 -        val snapshot = orderedSnapshot(playlistId, current, tracks)
 -        val results = if (old == snapshot) {
 +        val sourceSnapshot = orderedSnapshot(playlistId, current, tracks)
-+        val (snapshot, localPositions) = if (parent.customOrder) {
++        val ordered: Pair<List<PlaylistTrackEntity>, Map<Long, Int>> = if (parent.customOrder) {
 +            customSyncOrder(current, sourceSnapshot)
 +        } else {
-+            sourceSnapshot to emptyMap()
++            sourceSnapshot to emptyMap<Long, Int>()
 +        }
++        val snapshot = ordered.first
++        val localPositions = ordered.second
 +        // With a custom order, rows are in source order but positions follow the user, so compare by row.
 +        val unchanged = if (parent.customOrder) {
 +            old.sortedBy { it.id } == snapshot.sortedBy { it.id }
@@ -130,7 +132,7 @@ index 584bb60..1d4a17e 100644
              List(snapshot.size) { -1L }
          } else {
              clearSourceTracks(playlistId)
-@@ -159,6 +171,28 @@ interface PlaylistDao {
+@@ -159,6 +173,28 @@ interface PlaylistDao {
      @Query("SELECT * FROM playlist_tracks WHERE playlistId = :playlistId ORDER BY sourcePosition, timestamp, id")
      fun getTracksForPlaylist(playlistId: Long): Flow<List<PlaylistTrackEntity>>
  
@@ -159,7 +161,7 @@ index 584bb60..1d4a17e 100644
      @Query("SELECT COUNT(*) FROM playlist_tracks WHERE playlistId = :playlistId")
      fun getTrackCountForPlaylist(playlistId: Long): Flow<Int>
  
-@@ -376,6 +410,52 @@ internal fun orderedSnapshot(
+@@ -376,6 +412,52 @@ internal fun orderedSnapshot(
          .map { it.copy(occurrence = 0, sourcePosition = Int.MAX_VALUE) }
  }
  
