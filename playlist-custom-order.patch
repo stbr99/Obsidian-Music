@@ -1,4 +1,4 @@
-From 81f74b5839170f1f40454279da5bfef06d53aa9d Mon Sep 17 00:00:00 2001
+From 80bb3ea4e8c229d3789446e8b14a1e42114c4333 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?J=C3=B3el?= <joel@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 18:17:32 +0000
 Subject: [PATCH] Let users set a custom song order in playlists
@@ -23,14 +23,14 @@ Liked Songs is left out, as it already has no sort menu.
  .../core/data/AppDataBackupManager.kt         |   5 +-
  .../obsidian/core/data/local/AppDatabase.kt   |   2 +-
  .../core/data/local/DatabaseModule.kt         |   8 +-
- .../obsidian/core/data/local/PlaylistDao.kt   |  86 +++-
+ .../obsidian/core/data/local/PlaylistDao.kt   | 100 ++++-
  .../core/data/local/PlaylistEntity.kt         |   5 +-
  .../data/repository/PlaylistRepository.kt     |  14 +
  .../features/library/PlaylistReorderDialog.kt | 409 ++++++++++++++++++
  .../features/library/PlaylistScreen.kt        |  77 ++++
  .../features/library/PlaylistViewModel.kt     |  21 +
  .../data/local/PlaylistCustomOrderTest.kt     |  94 ++++
- 10 files changed, 715 insertions(+), 6 deletions(-)
+ 10 files changed, 722 insertions(+), 13 deletions(-)
  create mode 100644 app/src/main/java/com/varun/obsidian/features/library/PlaylistReorderDialog.kt
  create mode 100644 app/src/test/java/com/varun/obsidian/core/data/local/PlaylistCustomOrderTest.kt
 
@@ -104,9 +104,45 @@ index 6b00c46..68b55bc 100644
          // v11 is a broken intermediate state (identity-hash mismatch) — safe to wipe
          // because the import tables it contained were brand-new and empty.
 diff --git a/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt b/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt
-index 584bb60..2887c71 100644
+index 584bb60..498c32f 100644
 --- a/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt
 +++ b/app/src/main/java/com/varun/obsidian/core/data/local/PlaylistDao.kt
+@@ -12,7 +12,7 @@ interface PlaylistDao {
+     @Query("""
+         SELECT p.id, p.name, p.isLikedSongs, p.isDownloadFolder, p.coverArtUrl, 
+                COALESCE((SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlistId = p.id), 0) AS trackCount, 
+-               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri 
++               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri, p.customOrder 
+         FROM playlists p 
+         WHERE p.isDownloadFolder = 0 
+         ORDER BY p.isLikedSongs DESC, p.lastPlayedTimestamp DESC, p.id DESC
+@@ -22,7 +22,7 @@ interface PlaylistDao {
+     @Query("""
+         SELECT p.id, p.name, p.isLikedSongs, p.isDownloadFolder, p.coverArtUrl, 
+                COALESCE((SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlistId = p.id), 0) AS trackCount, 
+-               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri 
++               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri, p.customOrder 
+         FROM playlists p 
+         WHERE p.isDownloadFolder = 0 
+           AND NOT EXISTS (
+@@ -37,7 +37,7 @@ interface PlaylistDao {
+     @Query("""
+         SELECT p.id, p.name, p.isLikedSongs, p.isDownloadFolder, p.coverArtUrl, 
+                COALESCE((SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlistId = p.id), 0) AS trackCount, 
+-               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri 
++               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri, p.customOrder 
+         FROM playlists p 
+         WHERE p.isDownloadFolder = 0 
+           AND EXISTS (
+@@ -52,7 +52,7 @@ interface PlaylistDao {
+     @Query("""
+         SELECT p.id, p.name, p.isLikedSongs, p.isDownloadFolder, p.coverArtUrl, 
+                COALESCE((SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlistId = p.id), 0) AS trackCount, 
+-               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri 
++               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri, p.customOrder 
+         FROM playlists p 
+         WHERE p.isDownloadFolder = 1 
+         ORDER BY p.lastPlayedTimestamp DESC, p.id DESC
 @@ -131,8 +131,22 @@ interface PlaylistDao {
          val current = getTracksForPlaylistSync(playlistId)
          val old = current.filter { it.occurrence != 0 }
@@ -161,6 +197,33 @@ index 584bb60..2887c71 100644
      @Query("SELECT COUNT(*) FROM playlist_tracks WHERE playlistId = :playlistId")
      fun getTrackCountForPlaylist(playlistId: Long): Flow<Int>
  
+@@ -204,7 +240,7 @@ interface PlaylistDao {
+     @Query("""
+         SELECT p.id, p.name, p.isLikedSongs, p.isDownloadFolder, p.coverArtUrl, 
+                COALESCE((SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlistId = p.id), 0) AS trackCount, 
+-               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri 
++               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri, p.customOrder 
+         FROM playlists p 
+         WHERE p.id = :playlistId 
+         LIMIT 1
+@@ -321,7 +357,7 @@ interface PlaylistDao {
+     @Query("""
+         SELECT p.id, p.name, p.isLikedSongs, p.isDownloadFolder, p.coverArtUrl, 
+                COALESCE((SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlistId = p.id), 0) AS trackCount, 
+-               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri 
++               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri, p.customOrder 
+         FROM playlists p 
+         WHERE p.isDownloadFolder = 0 
+           AND NOT EXISTS (
+@@ -336,7 +372,7 @@ interface PlaylistDao {
+     @Query("""
+         SELECT p.id, p.name, p.isLikedSongs, p.isDownloadFolder, p.coverArtUrl, 
+                COALESCE((SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlistId = p.id), 0) AS trackCount, 
+-               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri 
++               p.spotifyPlaylistId, p.syncState, p.syncProgress, p.syncTotal, p.lastPlayedTimestamp, p.customCoverUri, p.customOrder 
+         FROM playlists p 
+         WHERE p.isDownloadFolder = 0 
+         ORDER BY p.isLikedSongs DESC, p.lastPlayedTimestamp DESC, p.id DESC
 @@ -376,6 +412,52 @@ internal fun orderedSnapshot(
          .map { it.copy(occurrence = 0, sourcePosition = Int.MAX_VALUE) }
  }
