@@ -1,4 +1,4 @@
-From d15fdf218ae93194ba3863a1a8c0b7961c044492 Mon Sep 17 00:00:00 2001
+From c4a783d48e131cb75cc7ac7eaf793b9e843139eb Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?J=C3=B3el?= <joel@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 15:00:42 +0000
 Subject: [PATCH] Stop player button glass from popping in and out
@@ -14,12 +14,12 @@ circles stay put and only the faint blur behind them pauses. The software
 (non-native) backdrop path is unchanged, as it always draws its own face.
 ---
  .../obsidian/core/components/LikeButton.kt    | 10 +++++++++-
- .../com/varun/obsidian/core/ui/Backdrop.kt    | 19 +++++++++++++++++++
- .../obsidian/features/player/PlayerScreen.kt  | 19 +++++++++++++++++--
- 3 files changed, 45 insertions(+), 3 deletions(-)
+ .../com/varun/obsidian/core/ui/Backdrop.kt    | 19 ++++++++++++++++++
+ .../obsidian/features/player/PlayerScreen.kt  | 20 +++++++++++++++++--
+ 3 files changed, 46 insertions(+), 3 deletions(-)
 
 diff --git a/app/src/main/java/com/varun/obsidian/core/components/LikeButton.kt b/app/src/main/java/com/varun/obsidian/core/components/LikeButton.kt
-index 3755011..92b45a3 100644
+index 3755011..47faf20 100644
 --- a/app/src/main/java/com/varun/obsidian/core/components/LikeButton.kt
 +++ b/app/src/main/java/com/varun/obsidian/core/components/LikeButton.kt
 @@ -1,6 +1,8 @@
@@ -41,13 +41,13 @@ index 3755011..92b45a3 100644
 +                                (morphSettledState?.value == false) &&
 +                                    !com.varun.obsidian.core.utils.PerformanceMode.isReducedEffects()
 +                            },
-+                            if (isLiked) likedColor.copy(alpha = 0.15f) else Color.White.copy(alpha = 0.08f),
++                            listOf(if (isLiked) likedColor.copy(alpha = 0.15f) else Color.White.copy(alpha = 0.08f)),
 +                        ).optimizedHazeEffect(
                              state = hazeState,
                              style = HazeStyle(
                                  backgroundColor = Color.Transparent,
 diff --git a/app/src/main/java/com/varun/obsidian/core/ui/Backdrop.kt b/app/src/main/java/com/varun/obsidian/core/ui/Backdrop.kt
-index 18973dd..b935e7f 100644
+index 18973dd..e2165e0 100644
 --- a/app/src/main/java/com/varun/obsidian/core/ui/Backdrop.kt
 +++ b/app/src/main/java/com/varun/obsidian/core/ui/Backdrop.kt
 @@ -4,6 +4,7 @@ import android.os.Build
@@ -72,7 +72,7 @@ index 18973dd..b935e7f 100644
 + */
 +internal fun Modifier.pausedGlassTint(
 +    paused: () -> Boolean,
-+    vararg tints: Color,
++    tints: List<Color>,
 +): Modifier = composed {
 +    if (!nativeBackdrop()) return@composed this
 +    drawBehind {
@@ -84,7 +84,7 @@ index 18973dd..b935e7f 100644
   * Deliberately independent of Haze's live-effect availability and draw ordering.
   */
 diff --git a/app/src/main/java/com/varun/obsidian/features/player/PlayerScreen.kt b/app/src/main/java/com/varun/obsidian/features/player/PlayerScreen.kt
-index 15b768a..db31b45 100644
+index 15b768a..b81e643 100644
 --- a/app/src/main/java/com/varun/obsidian/features/player/PlayerScreen.kt
 +++ b/app/src/main/java/com/varun/obsidian/features/player/PlayerScreen.kt
 @@ -2,6 +2,8 @@
@@ -96,7 +96,7 @@ index 15b768a..db31b45 100644
  import com.varun.obsidian.core.ui.backdropSource
  import com.varun.obsidian.core.ui.detailBackdropPreview
  import androidx.compose.material3.ripple
-@@ -592,7 +594,13 @@ fun Modifier.whiteGlassEffect(
+@@ -592,7 +594,12 @@ fun Modifier.whiteGlassEffect(
  
      if (effectiveHazeState != null) {
  
@@ -104,14 +104,13 @@ index 15b768a..db31b45 100644
 +        this.clip(shape)
 +            .pausedGlassTint(
 +                { morphSettledState?.value == false },
-+                Color.White.copy(alpha = 0.15f),
-+                Color.White.copy(alpha = 0.1f),
++                listOf(Color.White.copy(alpha = 0.15f), Color.White.copy(alpha = 0.1f)),
 +            )
 +            .backdropEffect(
  
              state = effectiveHazeState,
  
-@@ -7887,7 +7895,14 @@ private fun LyricsTranslateButton(
+@@ -7887,7 +7894,16 @@ private fun LyricsTranslateButton(
  
                      if (hazeState != null) {
  
@@ -121,8 +120,10 @@ index 15b768a..db31b45 100644
 +                                (morphSettledState?.value == false) &&
 +                                    !com.varun.obsidian.core.utils.PerformanceMode.isReducedEffects()
 +                            },
-+                            if (isTranslated) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
-+                            else Color.White.copy(alpha = 0.08f),
++                            listOf(
++                                if (isTranslated) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
++                                else Color.White.copy(alpha = 0.08f)
++                            ),
 +                        ).optimizedHazeEffect(
  
                              state = hazeState,
