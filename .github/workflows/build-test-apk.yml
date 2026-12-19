@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - "playlist-custom-order.patch"
+      - "*.patch"
       - ".github/workflows/build-test-apk.yml"
 
 jobs:
@@ -31,8 +31,12 @@ jobs:
           path: ~/.android/debug.keystore
           key: obsidian-dev-signing-key-v1
 
-      - name: Apply the playlist reorder patch
-        run: git apply playlist-custom-order.patch
+      # Applies every patch that's in the fork, in this order.
+      - name: Apply the patches
+        run: |
+          for p in playlist-custom-order.patch player-button-glass.patch player-frozen-glass.patch; do
+            if [ -f "$p" ]; then echo "Applying $p"; git apply "$p"; fi
+          done
 
       - name: Make it a separate test app (Obsidian Dev)
         run: |
