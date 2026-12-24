@@ -1,0 +1,35 @@
+name: Make pull request branch
+
+# Run by hand from the Actions tab. Takes the developer's latest code, applies
+# playlist-custom-order.patch, and saves the result as the "playlist-reorder"
+# branch in this fork, ready for a pull request.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  branch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get this fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply the patch to the developer's latest code
+        run: |
+          cp playlist-custom-order.patch /tmp/
+          git config user.name "${{ github.actor }}"
+          git config user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+          git remote add upstream https://github.com/Varun7009/Obsidian-Music.git
+          git fetch upstream main
+          git checkout -B playlist-reorder upstream/main
+          git am /tmp/playlist-custom-order.patch
+          # Credit the change to this GitHub account.
+          git commit --amend --reset-author --no-edit
+          git log --stat -1
+
+      - name: Save it as the playlist-reorder branch
+        run: git push --force origin playlist-reorder
